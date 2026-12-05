@@ -212,8 +212,10 @@ def test_qwen4_launch_arguments(engine):
     assert args[args.index("--alias") + 1] == "qwen4-35b-a3b-q4_k_m"
     assert args[args.index("-m") + 1].endswith(Q4)
     assert args[args.index("-c") + 1] == str(llamacpp.QWEN4_CONTEXT)
-    # The engine fits the experts to the card itself: no forced offload.
+    # The engine fits the experts to the card itself: no forced offload,
+    # and a margin wide enough to stay out of shared memory.
     assert "-ngl" not in args
+    assert args[args.index("--fit-target") + 1] == "2048"
     assert args[args.index("--mmproj") + 1].endswith(MMPROJ)
     assert "--chat-template-file" not in args
     # The draft head is opt-in: measured slower and unstable on this card.
@@ -233,7 +235,7 @@ def test_other_models_keep_full_offload(engine):
     args = engine["popen"][0]
     assert args[args.index("-ngl") + 1] == "999"
     assert args[args.index("--alias") + 1] == "qwen3.5-4b-q4_k_m"
-    assert "--spec-type" not in args
+    assert "--spec-type" not in args and "--fit-target" not in args
 
 
 # -- releases -------------------------------------------------------------

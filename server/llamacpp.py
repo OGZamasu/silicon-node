@@ -223,29 +223,37 @@ ARCH_MIN_BUILD = {"qwen4exp": 12969}
 
 
 QWEN4_ARCHS = frozenset(ARCH_MIN_BUILD)
-# Context served by default. The weights leave little of a 24 GB card
-# spare, and every token of KV is taken from the experts the engine can
-# keep on the GPU; callers can ask for more or less at load time.
-QWEN4_CONTEXT = int(os.environ.get("SILICON_NODE_QWEN4_CONTEXT", "32768"))
+# Context served by default; callers can ask for more or less at load
+# time. KV is cheap for this model but not free: every MiB of it is taken
+# from the experts the engine can keep on the GPU. Measured on a 3090 Ti
+# (Q4_K_M, vision loaded): 32K 77-85 tok/s, 64K 72-76, 128K 64-67.
+QWEN4_CONTEXT = int(os.environ.get("SILICON_NODE_QWEN4_CONTEXT", "65536"))
+# VRAM the engine leaves free when it places the experts, in MiB. The
+# engine's own default (1024) is not enough on a card that also drives a
+# desktop: measured on a 3090 Ti, a load that brought the card past about
+# 23.1 GB spilled into shared memory and decode fell from ~85 to ~24
+# tok/s, with nothing in the log to say why. 2048 keeps the same load at
+# 22.3 GB for a few tok/s.
+QWEN4_FIT_MARGIN = int(os.environ.get("SILICON_NODE_QWEN4_FIT_MARGIN",
+                                      "2048"))
 
 
 def qwen4_args(model_file: str, context: int) -> list[str]:
     """Launch arguments particular to Qwen4-35B-A3B.
 
-    Its routed experts (18 GB at Q4_K_M) do not all fit a 24 GB card
+    Its routed experts (18-20 GB at Q4_K_M) do not all fit a 24 GB card
     beside the rest of the model and the KV cache. The engine places them
-    itself (--fit, on by default): it fills the card to a 1 GiB margin
+    itself (--fit, on by default): it fills the card to the margin above
     and keeps the remaining layers' experts on the CPU. That only works
     when the layer count is left unset, so the caller must not pass -ngl.
-    The 11.5 GB per-layer n-gram table is read from disk on demand and
-    never becomes resident.
+    The per-layer n-gram table (11.5-14 GB) is read from disk on demand
+    and never becomes resident.
 
-    Multi-token prediction with the published draft head is opt-in
+    Multi-token prediction with a separate draft head is opt-in
     (SILICON_NODE_QWEN4_MTP=1, with the mtp-*.gguf file beside the
-    model). Measured on a 3090 Ti with b13002 it is a loss: the head
-    takes VRAM the experts needed, a third of its drafts are accepted,
-    decode falls from 64 to 16 tok/s, and the engine died mid-request."""
-    args: list[str] = []
+    model). Measured, it is a loss here: about 37% of drafts are
+    accepted and decode drops from 77-85 to 66-71 tok/s."""
+    args = ["--fit-target", str(QWEN4_FIT_MARGIN)]
     mtp = mtp_for(model_file)
     if mtp is not None and os.environ.get("SILICON_NODE_QWEN4_MTP",
                                           "0") == "1":
