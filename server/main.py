@@ -1639,7 +1639,8 @@ async def llm_start(request: Request):
                          or gguf_resolve(body.get("model")))
             if gguf_file is None:
                 return JSONResponse(status_code=404, content={
-                    "error": str(exc),
+                    "error": f"No installed chat model matches {named!r} "
+                             "— neither a ninfer model nor a GGUF one.",
                     "models": exc.choices + [
                         gguf_id(f) for f in
                         (m["file"] for m in LLAMACPP.installed_models())]})
