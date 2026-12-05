@@ -948,15 +948,17 @@ function render() {
 
   $("#llm-card").innerHTML = llmOn ? `
     <div class="titlerow"><span class="big">${llm.model}</span>
-      <span class="right">${llm.profile}</span></div>
+      <span class="right">${llm.profile || llm.engine || ""}</span></div>
     <div class="readouts">
       <div class="readout"><div class="rl">state</div>
         <div class="rv ${llm.healthy ? "good" : ""}">${llm.healthy ? "healthy" : "starting"}</div></div>
       <div class="readout"><div class="rl">uptime</div>
         <div class="rv" data-up-base="${llm.uptime_s ?? 0}" data-up-t="${Date.now()}">${dhms(llm.uptime_s ?? 0)}</div></div>
     </div>
-    <div class="caption">Serving OpenAI and Anthropic APIs on port 8081.
-    3D jobs pause it automatically; it returns when the queue is quiet.</div>`
+    <div class="caption">${llm.engine === "llama.cpp"
+      ? `Serving the OpenAI API on port ${(S.gguf && S.gguf.port) || 8082} (llama.cpp, ${Math.round((llm.context_length || 0) / 1024)}K context). 3D jobs stop it; reload it from Models afterwards.`
+      : `Serving OpenAI and Anthropic APIs on port 8081.
+    3D jobs pause it automatically; it returns when the queue is quiet.`}</div>`
     : `<div class="empty">No model loaded — the GPU is free for 3D work.
        Load one on the Models page.</div>`;
 
@@ -1263,11 +1265,12 @@ async function toggleRepo(repo) {
     renderSearch();
   }
 }
-async function dlPick(repo, file, mmproj, lora, btn) {
+async function dlPick(repo, file, mmproj, lora, btn, mtp) {
   btn.disabled = true; btn.textContent = "Queued";
   const body = { repo, file };
   if (mmproj) body.mmproj = mmproj;
   if (lora) body.lora = lora;
+  if (mtp) body.mtp = mtp;
   try { await j("/v1/gguf/download", { method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body) }); }
@@ -1326,7 +1329,7 @@ function renderGguf() {
       <div class="grow"><div class="name">${p.name}</div>
       <div class="sub">${p.note}</div></div>
       <span class="num">${p.lora && have.has(p.file) ? "0.01" : p.size_gb} GB</span>
-      <button class="primary" onclick="dlPick('${p.repo}', '${p.file}', '${p.mmproj || ""}', '${p.lora || ""}', this)">Download</button>
+      <button class="primary" onclick="dlPick('${p.repo}', '${p.file}', '${p.mmproj || ""}', '${p.lora || ""}', this, '${p.mtp || ""}')">Download</button>
     </div>`);
   }
   for (const [n, d] of Object.entries(dls)) {
@@ -1352,8 +1355,8 @@ function renderGguf() {
       `<button onclick="loadGguf('${m.file}', this, '${a.file}')">Load ${a.label}</button>`).join("");
     rows.push(`<div class="row">
       <span class="dot ${loaded ? "ok" : "warn"}"></span>
-      <div class="grow"><div class="name">${m.file}</div>
-      <div class="sub">${loaded ? "loaded and serving" : "installed"}${act ? ` · ${act} adapter active` : ""}${m.engine === "prism" ? " · PrismML fork" : ""}${m.mmproj ? " · vision" : ""}</div></div>
+      <div class="grow"><div class="name">${m.name || m.file}</div>
+      <div class="sub">${loaded ? "loaded and serving" : "installed"}${act ? ` · ${act} adapter active` : ""}${m.engine === "prism" ? " · PrismML fork" : ""}${m.mmproj ? " · vision" : ""}${loaded && g.mtp ? " · draft head active" : ""}${m.parts ? ` · ${m.parts} files` : ""}</div></div>
       <span class="num">${m.size_gb} GB</span>
       ${loaded ? `<button onclick="j('/v1/gguf/stop',{method:'POST'}).then(poll)">Unload</button>`
                : `<button class="primary" onclick="loadGguf('${m.file}', this)">Load</button>`}${adapterBtns}

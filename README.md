@@ -24,7 +24,13 @@ leaving your house.
 - **Run chat AI.** A 27B model with a huge memory, or any GGUF model you
   download — with a one-click model library. Bonsai 2 27B, PrismML's
   1.76-bit ternary 27B, is a one-click pick; the llama.cpp fork it needs
-  fetches itself.
+  fetches itself. So is Qwen4 35B-A3B: on a 24 GB card it answers at
+  60–90 tokens a second with a 32K context, sees images and calls tools.
+  The engine places as many of its experts on the GPU as fit and reads
+  its 11.5 GB n-gram table from disk; an llama.cpp too old to know the
+  model is updated on first load. Every GGUF model is switched to and
+  chatted with through the same `/v1/llm` routes as the built-in one, so
+  a paired Mac lists them without knowing which engine serves which.
 
 Your Mac sees all of it automatically: live progress bars, a queue you
 can reorder or cancel, and a card showing exactly what your GPU is doing

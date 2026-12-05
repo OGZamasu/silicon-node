@@ -14,9 +14,11 @@ import json
 import logging
 import os
 import re
+import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -40,6 +42,8 @@ GGUF_DIR = Path(os.environ.get(
     str(hostos.WIN_MODELS / "gguf")
     if hostos.IS_WSL else "/opt/silicon/models/gguf"))
 _EXE = "llama-server.exe" if hostos.IS_WSL else "llama-server"
+# Written beside the engine at install time: the release tag it came from.
+_BUILD_FILE = "BUILD"
 
 
 def _path_arg(p: Path) -> str:
@@ -60,14 +64,242 @@ def needs_prism(model_file: str) -> bool:
     return bool(_PRISM_QUANTS.search(Path(model_file).name))
 
 
-def mmproj_for(model_file: str) -> Path | None:
-    """The vision projector shipped beside a 27B Bonsai GGUF, if it was
-    downloaded: `<stem>-mmproj-*.gguf`, Q8_0 preferred. None = text only."""
-    stem = re.sub(r"-[A-Za-z0-9_]+\.gguf$", "", Path(model_file).name)
-    candidates = sorted(GGUF_DIR.glob(f"{stem}-mmproj-*.gguf"))
+# A GGUF too big for one file is published as shards,
+# `<name>-00001-of-00003.gguf` and so on. The engine is handed the first
+# shard and finds the rest beside it; everywhere else the set is ONE model
+# whose id is that first shard's name.
+_SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
+
+
+def split_parts(model_file: str) -> list[str]:
+    """Every shard of a split GGUF, first to last; the name itself for a
+    single-file model."""
+    name = Path(model_file).name
+    m = _SPLIT.search(name)
+    if not m:
+        return [name]
+    total = int(m.group(2))
+    if not 1 <= total <= 999:
+        return [name]
+    stem = name[:m.start()]
+    return [f"{stem}-{i:05d}-of-{total:05d}.gguf"
+            for i in range(1, total + 1)]
+
+
+def is_first_part(model_file: str) -> bool:
+    m = _SPLIT.search(Path(model_file).name)
+    return m is None or int(m.group(1)) == 1
+
+
+def display_name(model_file: str) -> str:
+    """The model as a person names it: no shard counter, no extension."""
+    name = Path(model_file).name
+    if _SPLIT.search(name):
+        return _SPLIT.sub("", name)
+    return name.removesuffix(".gguf")
+
+
+def model_id(model_file: str) -> str:
+    """The id a GGUF model is listed, switched and served under: its name
+    in lower case, without shard counter or extension
+    (qwen4-35b-a3b-q4_k_m). The engine is launched with it as --alias, so
+    its own /v1/models agrees with what this node advertises."""
+    return display_name(model_file).lower()
+
+
+def _norm(name: str) -> str:
+    """Letters and digits only, lower case: the Mac's own loose model-name
+    comparison, so every spelling it can produce lands on the same key."""
+    name = Path(str(name)).name
+    return re.sub(r"[^a-z0-9]", "", display_name(name).lower())
+
+
+def _family(model_file: str) -> str:
+    """The name a model's companion files are published under: the file
+    name without its shard counter and quantization tag."""
+    name = _SPLIT.sub(".gguf", Path(model_file).name)
+    return re.sub(r"-[A-Za-z0-9_]+\.gguf$", "", name)
+
+
+def _companion(model_file: str, kind: str, prefer: str) -> Path | None:
+    """A downloaded companion of `kind` (mmproj, mtp) for this model.
+    Two naming schemes are in use: `<family>-mmproj-<quant>.gguf`
+    (PrismML) and `<kind>-<family>-<quant>.gguf` (ggml-org)."""
+    family = _family(model_file)
+    candidates = sorted({*GGUF_DIR.glob(f"{family}-{kind}-*.gguf"),
+                         *GGUF_DIR.glob(f"{kind}-{family}-*.gguf")})
     if not candidates:
         return None
-    return next((c for c in candidates if "Q8_0" in c.name), candidates[0])
+    return next((c for c in candidates if prefer in c.name), candidates[0])
+
+
+def mmproj_for(model_file: str) -> Path | None:
+    """The vision projector that belongs to a GGUF, if it was downloaded;
+    Q8_0 preferred. None = text only."""
+    return _companion(model_file, "mmproj", "Q8_0")
+
+
+def mtp_for(model_file: str) -> Path | None:
+    """The multi-token-prediction draft head published beside a GGUF
+    (Qwen4), if it was downloaded: the engine drafts a few tokens with it
+    and the model verifies them in one pass. None = plain decoding."""
+    return _companion(model_file, "mtp", "Q4_0")
+
+
+def is_companion(name: str) -> bool:
+    """Projectors, draft heads and adapters ride along with the weights
+    they belong to; none of them is a model to load."""
+    return ("-mmproj-" in name or name.startswith(("mmproj-", "mtp-"))
+            or "-mtp-" in name or name in ADAPTERS)
+
+
+def gguf_arch(path: Path) -> str | None:
+    """`general.architecture` from a GGUF header, or None when the file is
+    not a readable GGUF. It is the first key llama.cpp's converter writes,
+    so this reads a few hundred bytes, never the weights."""
+    try:
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns)
+        if key in _ARCH_SEEN:
+            return _ARCH_SEEN[key]
+        with open(path, "rb") as f:
+            head = f.read(1 << 16)
+    except OSError:
+        return None
+    arch = _ARCH_SEEN[key] = _arch_in(head)
+    return arch
+
+
+# Header reads, remembered per (path, size, mtime): status routes ask on
+# every poll and the files live on a slow mount.
+_ARCH_SEEN: dict[tuple, str | None] = {}
+
+
+def _arch_in(head: bytes) -> str | None:
+    if head[:4] != b"GGUF" or len(head) < 24:
+        return None
+    key = b"general.architecture"
+    at = head.find(struct.pack("<Q", len(key)) + key)
+    if at < 0:
+        return None
+    at += 8 + len(key)
+    try:
+        (vtype,) = struct.unpack_from("<I", head, at)
+        (vlen,) = struct.unpack_from("<Q", head, at + 4)
+    except struct.error:
+        return None
+    if vtype != 8 or vlen > 64:   # 8 = string
+        return None
+    return head[at + 12:at + 12 + vlen].decode("utf-8", "replace") or None
+
+
+# Architectures that need a llama.cpp build newer than "whatever was
+# fetched once": the first upstream build that can load them. Qwen4
+# (Gated DeltaNet + sparse attention + the per-layer n-gram table) landed
+# upstream as `qwen4exp` in b12969.
+ARCH_MIN_BUILD = {"qwen4exp": 12969}
+
+
+QWEN4_ARCHS = frozenset(ARCH_MIN_BUILD)
+# Context served by default. The weights leave little of a 24 GB card
+# spare, and every token of KV is taken from the experts the engine can
+# keep on the GPU; callers can ask for more or less at load time.
+QWEN4_CONTEXT = int(os.environ.get("SILICON_NODE_QWEN4_CONTEXT", "32768"))
+
+
+def qwen4_args(model_file: str, context: int) -> list[str]:
+    """Launch arguments particular to Qwen4-35B-A3B.
+
+    Its routed experts (18 GB at Q4_K_M) do not all fit a 24 GB card
+    beside the rest of the model and the KV cache. The engine places them
+    itself (--fit, on by default): it fills the card to a 1 GiB margin
+    and keeps the remaining layers' experts on the CPU. That only works
+    when the layer count is left unset, so the caller must not pass -ngl.
+    The 11.5 GB per-layer n-gram table is read from disk on demand and
+    never becomes resident.
+
+    Multi-token prediction with the published draft head is opt-in
+    (SILICON_NODE_QWEN4_MTP=1, with the mtp-*.gguf file beside the
+    model). Measured on a 3090 Ti with b13002 it is a loss: the head
+    takes VRAM the experts needed, a third of its drafts are accepted,
+    decode falls from 64 to 16 tok/s, and the engine died mid-request."""
+    args: list[str] = []
+    mtp = mtp_for(model_file)
+    if mtp is not None and os.environ.get("SILICON_NODE_QWEN4_MTP",
+                                          "0") == "1":
+        args += ["--spec-type", "draft-mtp",
+                 "--spec-draft-model", _path_arg(mtp)]
+    return args
+
+
+def min_build_for(model_file: str) -> int | None:
+    """The oldest stock build that can load this file, when we know one."""
+    return ARCH_MIN_BUILD.get(gguf_arch(GGUF_DIR / Path(model_file).name)
+                              or "")
+
+
+def model_size(model_file: str) -> int | None:
+    """Bytes on disk of a model, all shards together. None while any
+    shard is missing or still arriving, so a set is never offered half
+    here."""
+    total = 0
+    for part in split_parts(model_file):
+        try:
+            total += (GGUF_DIR / part).stat().st_size
+        except OSError:
+            return None
+        if len(split_parts(model_file)) > 1 and GGUF_DL.arriving(part):
+            return None
+    return total
+
+
+def removable_files(model_file: str) -> list[Path]:
+    """What uninstalling a model takes off the disk: every shard, plus its
+    projector and draft head unless another installed quantization of the
+    same model still uses them."""
+    name = Path(model_file).name
+    files = [GGUF_DIR / part for part in split_parts(name)]
+    shared = any(
+        _family(p.name) == _family(name)
+        for p in GGUF_DIR.glob("*.gguf")
+        if p.name not in split_parts(name) and not is_companion(p.name)
+        and is_first_part(p.name))
+    if not shared:
+        files += [c for c in (mmproj_for(name), mtp_for(name)) if c]
+    return files
+
+
+def installed_files() -> list[str]:
+    """Loadable models in the library, by file name (first shard for a
+    split set); companions and incomplete sets left out."""
+    if not GGUF_DIR.is_dir():
+        return []
+    return [p.name for p in sorted(GGUF_DIR.glob("*.gguf"))
+            if not is_companion(p.name) and is_first_part(p.name)
+            and model_size(p.name) is not None]
+
+
+def resolve_model(wanted: str | None) -> str | None:
+    """The installed file a caller means, or None when the name is not a
+    GGUF model here. Accepts the advertised id, the file name (any shard),
+    or the bare model name when exactly one quantization of it is
+    installed (qwen4-35b-a3b)."""
+    if not wanted:
+        return None
+    files = installed_files()
+    key = _norm(wanted)
+    if not key:
+        return None
+    for f in files:
+        if key == _norm(f):
+            return f
+    by_family = [f for f in files if key == _norm(_family(f) + ".gguf")]
+    return by_family[0] if len(by_family) == 1 else None
+
+
+def _build_number(tag: str | None) -> int | None:
+    m = re.fullmatch(r"b(\d+)", (tag or "").strip())
+    return int(m.group(1)) if m else None
 
 
 # Runtime adapters: small LoRA files applied at load time with --lora,
@@ -117,6 +349,17 @@ def adapters_for(model_file: str) -> list[dict]:
 # One-click picks beside the Hugging Face search: models worth naming because
 # the search can't tell you what they need (a companion file, a fork).
 GGUF_PICKS = [
+    {"id": "qwen4-35b-a3b", "name": "Qwen4 35B-A3B (Q4_K_M)",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "file": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+     "mmproj": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+     "size_gb": 33.5,
+     "note": "Qwen's 35B mixture-of-experts model (3B active per token), "
+             "with vision and tool calling. Three shards plus a "
+             "projector; the engine fits the experts to the card and "
+             "reads the 11.5 GB n-gram table from disk. Needs llama.cpp "
+             "b12969 or newer — an older engine here is updated on "
+             "first load."},
     {"id": "bonsai-2-27b", "name": "Bonsai 2 27B (PrismML, ternary)",
      "repo": "prism-ml/Ternary-Bonsai-2-27B-gguf",
      "file": "Ternary-Bonsai-2-27B-PTQ1_0.gguf",
@@ -239,15 +482,39 @@ class LlamaCppManager:
         else:
             self.engine_install = state
 
+    def _installing(self, flavor: str) -> bool:
+        state = (self.prism_engine_install if flavor == "prism"
+                 else self.engine_install)
+        return bool(state) and not state.get("error")
+
     def install_engine_async(self, flavor: str = "stock") -> None:
-        if flavor == "prism":
-            if self.prism_engine_installed or self.prism_engine_install:
-                return
-        elif self.engine_installed or self.engine_install:
+        if self.engine_ready(flavor) or self._installing(flavor):
             return
         self._progress(flavor, {"stage": "resolving", "error": None})
         threading.Thread(target=self._install_engine, args=(flavor,),
                          daemon=True).start()
+
+    def update_engine_async(self, flavor: str = "stock") -> None:
+        """Replace an installed engine with the newest build. Refused while
+        that engine is serving: its files are in use."""
+        if self._installing(flavor):
+            return
+        if self.running and self.engine_flavor == flavor:
+            raise RuntimeError(
+                "The engine is serving a model right now — unload it, then "
+                "update.")
+        self._progress(flavor, {"stage": "resolving", "error": None})
+        threading.Thread(target=self._install_engine, args=(flavor,),
+                         daemon=True).start()
+
+    def engine_build(self, flavor: str = "stock") -> str | None:
+        """The release tag the installed engine came from (b13002), or
+        None for an engine fetched before builds were recorded."""
+        try:
+            tag = (self.engine_dir(flavor) / _BUILD_FILE).read_text().strip()
+        except OSError:
+            return None
+        return tag or None
 
     @staticmethod
     def _matching_assets(assets: list[dict]) -> tuple[dict | None, dict | None]:
@@ -279,26 +546,47 @@ class LlamaCppManager:
             n = a["name"].lower()
             return (("ubuntu" in n or "linux" in n) and "x64" in n
                     and (n.endswith(".zip") or n.endswith(".tar.gz")))
+
+        def _plain(a):
+            # The generic build: no accelerator or distro-version tag
+            # between "ubuntu" and the architecture.
+            return bool(re.search(r"-bin-(ubuntu|linux)-x64\.",
+                                  a["name"].lower()))
         # Prefer a CUDA build when the release carries one; the plain
         # ubuntu build still serves (CPU-only) rather than failing outright.
-        cuda = [a for a in assets if _lin(a) and "cuda" in a["name"].lower()]
-        asset = (min(cuda, key=_rank) if cuda
-                 else next((a for a in assets if _lin(a)), None))
-        return asset, None
+        # Releases also publish the CUDA runtime as its own `cudart-`
+        # bundle: that is a companion to fetch, never the engine itself.
+        cuda = [a for a in assets if _lin(a) and "cuda" in a["name"].lower()
+                and "cudart" not in a["name"].lower()]
+        if cuda:
+            asset = min(cuda, key=_rank)
+            token = re.search(r"cuda-[0-9.]+", asset["name"].lower())
+            cudart = next((a for a in assets
+                           if _lin(a) and "cudart" in a["name"].lower()
+                           and token and token.group(0) in a["name"].lower()),
+                          None)
+            return asset, cudart
+        return next((a for a in assets if _plain(a)), None), None
 
     def _release_for(self, flavor: str) -> dict:
-        """Stock: upstream's latest. Prism: the newest fork release that
-        actually has this host's build attached — a fresh tag can sit for
-        an hour with only some platforms uploaded."""
+        """The newest release that actually has this host's build attached.
+
+        Stock: upstream's numbered builds (b12345). They are published as
+        pre-releases now, and `releases/latest` answers with a version tag
+        that carries no binaries at all, so the list is walked instead.
+        Prism: the fork's own releases — a fresh tag can sit for an hour
+        with only some platforms uploaded."""
         if flavor != "prism":
             # Upstream's "latest" can be a stub with no binaries (v0.6.0
             # carries only nightly-tag.txt) while the real builds ship as
             # bNNNN prereleases, so walk recent releases for a usable one.
             releases = _fetch_json("https://api.github.com/repos/ggml-org/"
-                                   "llama.cpp/releases?per_page=10")
+                                   "llama.cpp/releases?per_page=30")
             for rel in releases:
                 if rel.get("draft"):
                     continue
+                if _build_number(rel.get("tag_name")) is None:
+                    continue   # the version-tag stub, not a build
                 asset, _ = self._matching_assets(rel.get("assets", []))
                 if asset:
                     return rel
@@ -330,7 +618,13 @@ class LlamaCppManager:
                 z.extractall(target)
 
     def _install_engine(self, flavor: str = "stock") -> None:
+        """Fetch the newest build into a fresh folder and swap it in, so a
+        failed or interrupted download never leaves half an engine where a
+        working one was. Serves both the first install and an update."""
+        import shutil  # noqa: PLC0415
         target = self.engine_dir(flavor)
+        fresh = target.with_name(target.name + ".new")
+        old = target.with_name(target.name + ".old")
         try:
             rel = self._release_for(flavor)
             asset, cudart = self._matching_assets(rel.get("assets", []))
@@ -338,36 +632,59 @@ class LlamaCppManager:
                 raise RuntimeError(
                     "No usable build for this OS in the latest llama.cpp "
                     "release.")
-            target.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(fresh, ignore_errors=True)
+            fresh.mkdir(parents=True)
             for a in [asset] + ([cudart] if cudart else []):
                 self._progress(flavor, {
                     "stage": f"downloading {a['name']}", "error": None})
-                dest = target / a["name"]
+                dest = fresh / a["name"]
                 urllib.request.urlretrieve(a["browser_download_url"], dest)
                 self._progress(flavor, {"stage": f"extracting {a['name']}",
                                         "error": None})
-                self._extract(dest, target)
+                self._extract(dest, fresh)
                 dest.unlink()
             # Releases nest the binaries a folder down (build/bin, or the
             # tag-named folder the fork's tarballs unpack to) — flatten.
-            if not (target / _EXE).exists():
-                nested = next(target.rglob(_EXE), None)
-                if nested is not None:
-                    for f in nested.parent.iterdir():
-                        f.rename(target / f.name)
-            if not (target / _EXE).exists():
+            # The CUDA runtime bundle unpacks to its own folder too.
+            for nested in [p.parent for p in fresh.rglob(_EXE)] + \
+                    [p.parent for p in fresh.rglob("libcudart.so*")]:
+                if nested == fresh:
+                    continue
+                for f in nested.iterdir():
+                    if not (fresh / f.name).exists():
+                        f.rename(fresh / f.name)
+            if not (fresh / _EXE).exists():
                 raise RuntimeError(f"{_EXE} not found after extraction.")
             if not hostos.IS_WSL:
                 # zipfile drops the exec bit.
-                for f in target.iterdir():
+                for f in fresh.iterdir():
                     if f.is_file() and (f.name.startswith("llama")
-                                        or f.suffix == ".so"):
+                                        or ".so" in f.name):
                         f.chmod(f.stat().st_mode | 0o755)
+            (fresh / _BUILD_FILE).write_text(str(rel.get("tag_name") or ""))
+            self._progress(flavor, {"stage": "installing", "error": None})
+            with self._lock:
+                if self._proc is not None and self.engine_flavor == flavor \
+                        and self.healthy():
+                    raise RuntimeError(
+                        "A model was loaded while the new build downloaded; "
+                        "unload it and update again.")
+                shutil.rmtree(old, ignore_errors=True)
+                if target.exists():
+                    target.rename(old)
+                try:
+                    fresh.rename(target)
+                except OSError:
+                    if old.exists() and not target.exists():
+                        old.rename(target)   # put the working engine back
+                    raise
+            shutil.rmtree(old, ignore_errors=True)
             self._progress(flavor, None)
             log.info("llama.cpp engine installed (%s, %s)", flavor,
                      rel.get("tag_name"))
         except Exception as exc:  # noqa: BLE001
             log.exception("engine install failed (%s)", flavor)
+            shutil.rmtree(fresh, ignore_errors=True)
             self._progress(flavor, {"stage": "failed", "error": str(exc)[:200]})
 
     # -- state ------------------------------------------------------------
@@ -388,28 +705,47 @@ class LlamaCppManager:
     def installed_models(self) -> list[dict]:
         if not GGUF_DIR.is_dir():
             return []
-        # Projectors and adapters are companions, not models: they ride
-        # along with the weights they belong to instead of appearing as
-        # something to load.
-        return [{"file": p.name,
-                 "size_gb": round(p.stat().st_size / 1e9, 1),
-                 "engine": "prism" if needs_prism(p.name) else "stock",
-                 "mmproj": mmproj_for(p.name) is not None,
-                 "adapters": adapters_for(p.name)}
-                for p in sorted(GGUF_DIR.glob("*.gguf"))
-                if "-mmproj-" not in p.name and p.name not in ADAPTERS]
+        # Projectors, draft heads and adapters are companions, not models:
+        # they ride along with the weights they belong to instead of
+        # appearing as something to load. A split GGUF is one row, under
+        # its first shard's name, once every shard is here.
+        out = []
+        for p in sorted(GGUF_DIR.glob("*.gguf")):
+            if is_companion(p.name) or not is_first_part(p.name):
+                continue
+            size = model_size(p.name)
+            if size is None:
+                continue   # shards still missing or mid-download
+            entry = {"file": p.name,
+                     "id": model_id(p.name),
+                     "name": display_name(p.name),
+                     "size_gb": round(size / 1e9, 1),
+                     "engine": "prism" if needs_prism(p.name) else "stock",
+                     "mmproj": mmproj_for(p.name) is not None,
+                     "mtp": mtp_for(p.name) is not None,
+                     "adapters": adapters_for(p.name)}
+            parts = split_parts(p.name)
+            if len(parts) > 1:
+                entry["parts"] = len(parts)
+            out.append(entry)
+        return out
 
     def status(self) -> dict:
         alive = self.healthy(3, max_age=5)
         return {
             "engine_installed": self.engine_installed,
+            "engine_build": self.engine_build(),
             "engine_install": self.engine_install,
             "prism_engine_installed": self.prism_engine_installed,
             "prism_engine_install": self.prism_engine_install,
             "engine_flavor": self.engine_flavor if alive else None,
             "running": alive,
             "model": self.model_file if alive else None,
+            "model_id": model_id(self.model_file)
+            if alive and self.model_file else None,
             "lora": self.lora_active if alive else None,
+            "mtp": bool(getattr(self, "mtp_active", False)) and alive,
+            "slots": getattr(self, "slots", None) if alive else None,
             "port": PORT,
             "models": self.installed_models(),
             "picks": GGUF_PICKS,
@@ -432,9 +768,10 @@ class LlamaCppManager:
         """Long context by default where it plainly fits: 128K of KV
         beside a small GGUF is cheap on a 24 GB card, while a big GGUF
         needs the VRAM for weights. Callers can always override."""
-        try:
-            size = (GGUF_DIR / name).stat().st_size
-        except OSError:
+        if gguf_arch(GGUF_DIR / name) in QWEN4_ARCHS:
+            return QWEN4_CONTEXT
+        size = model_size(name)
+        if size is None:
             return 32768
         if size < 6_000_000_000:
             return 131072
@@ -442,39 +779,79 @@ class LlamaCppManager:
             return 65536
         return 32768
 
+    def preflight(self, model_file: str) -> tuple[str, str]:
+        """Everything a load needs, checked before the serving model is
+        touched: the file is whole, its engine is here, and that engine is
+        new enough to know the architecture. Returns (file name, engine
+        flavor); raises RuntimeError with what to do otherwise."""
+        name = Path(model_file).name
+        flavor = "prism" if needs_prism(name) else "stock"
+        if not self.engine_ready(flavor):
+            self.install_engine_async(flavor)
+            raise RuntimeError(
+                "PrismML's llama.cpp fork is downloading — this ternary "
+                "model needs it; watch the Models page and try again "
+                "when it lands." if flavor == "prism" else
+                "The llama.cpp engine is downloading — watch the "
+                "Models page and try again when it lands.")
+        if model_size(name) is None:
+            raise RuntimeError(f"No {name} in the model library.")
+        need = min_build_for(name) if flavor == "stock" else None
+        have = _build_number(self.engine_build())
+        if need and (have is None or have < need):
+            # The engine fetched once, long ago, cannot read this file.
+            # A stock model it is serving has to go first: its files are
+            # the ones being replaced.
+            if self.running and self.engine_flavor == "stock":
+                self.stop()
+            self.update_engine_async("stock")
+            raise RuntimeError(
+                f"{display_name(name)} needs llama.cpp build b{need} or "
+                f"newer; this node has "
+                f"{self.engine_build() or 'an older build'}. A newer build "
+                "is downloading — watch the Models page and try again "
+                "when it lands.")
+        if self._installing(flavor):
+            raise RuntimeError(
+                "The llama.cpp engine is being updated — try again when it "
+                "lands.")
+        return name, flavor
+
     def start(self, model_file: str, context: int | None = None,
               wait_healthy_s: float = 240.0,
               lora: str | None = None) -> None:
+        # Before the lock: preflight may have to stop() a serving model,
+        # and stop() takes this same lock.
+        name, flavor = self.preflight(model_file)
         with self._lock:
-            name = Path(model_file).name
-            flavor = "prism" if needs_prism(name) else "stock"
-            if not self.engine_ready(flavor):
-                self.install_engine_async(flavor)
-                raise RuntimeError(
-                    "PrismML's llama.cpp fork is downloading — this ternary "
-                    "model needs it; watch the Models page and try again "
-                    "when it lands." if flavor == "prism" else
-                    "The llama.cpp engine is downloading — watch the "
-                    "Models page and try again when it lands.")
             engine_dir = self.engine_dir(flavor)
-            if not (GGUF_DIR / name).exists():
-                raise RuntimeError(f"No {name} in the model library.")
             if context is None:
                 context = self.default_context(name)
             self.context = int(context)
             self._kill_instances()
             self._probe = None
+            qwen4 = gguf_arch(GGUF_DIR / name) in QWEN4_ARCHS
             args = [str(engine_dir / _EXE),
                     "-m", _path_arg(GGUF_DIR / name),
                     "--host", "127.0.0.1", "--port", str(PORT),
-                    "-ngl", "999", "-c", str(context), "--no-webui",
+                    "-c", str(context), "--no-webui",
                     # Mirror the Mac's LlamaArguments: --jinja is what
                     # makes tool calls work without per-model cases.
-                    "--jinja"]
+                    "--jinja",
+                    # Serve under the advertised id, not the file path the
+                    # engine would otherwise report (a shard name, for a
+                    # split model).
+                    "--alias", model_id(name)]
+            self.mtp_active = False
+            if qwen4:
+                args += qwen4_args(name, int(context))
+                self.mtp_active = "--spec-draft-model" in args
+            else:
+                args += ["-ngl", "999"]
             mmproj = mmproj_for(name)
             if mmproj is not None:
-                # Image input for the 27B Bonsai family; loaded lazily by
-                # llama-server, so text-only chat pays nothing for it.
+                # Image input; loaded lazily by llama-server, so text-only
+                # chat pays nothing for it.
                 args += ["--mmproj", _path_arg(mmproj)]
             self.lora_active = None
             if lora:
@@ -521,6 +898,7 @@ class LlamaCppManager:
         while time.time() < deadline:
             if self.healthy():
                 log.info("llama-server healthy with %s", name)
+                self.slots = self._read_slots()
                 return
             time.sleep(3)
         tail = ""
@@ -533,9 +911,20 @@ class LlamaCppManager:
             f"llama-server did not come up in {wait_healthy_s:.0f}s. "
             f"Log tail: {tail}")
 
+    def _read_slots(self) -> int | None:
+        """How many conversations the engine serves at once (they share
+        one context pool), as it reports itself."""
+        try:
+            props = json.loads(hostos.http_get(
+                f"http://127.0.0.1:{PORT}/props", 5))
+            return int(props["total_slots"])
+        except Exception:  # noqa: BLE001
+            return None
+
     def stop(self) -> None:
         with self._lock:
             self.lora_active = None
+            self.mtp_active = False
             if self._proc is not None:
                 try:
                     self._proc.terminate()
@@ -561,8 +950,22 @@ class GGUFDownloads:
         self.active: dict[str, dict] = {}
 
     def start(self, repo: str, filename: str) -> None:
-        url = f"https://huggingface.co/{repo}/resolve/main/{filename}"
-        self.start_url(url, filename, label=repo)
+        """One file, or every shard of a split GGUF when given any of
+        them: a set is useless until it is complete."""
+        folder = filename.rsplit("/", 1)[0] + "/" if "/" in filename else ""
+        for part in split_parts(filename):
+            url = f"https://huggingface.co/{repo}/resolve/main/{folder}{part}"
+            self.start_url(url, part, label=repo)
+
+    def arriving(self, name: str) -> bool:
+        """True while a download of this file is in flight (or failed
+        part-way and left a short file behind)."""
+        st = self.active.get(name)
+        if st is None:
+            return False
+        if st.get("error"):
+            return True
+        return not st.get("done")
 
     def start_url(self, url: str, filename: str,
                   label: str | None = None,
@@ -592,7 +995,16 @@ class GGUFDownloads:
                 "User-Agent": "silicon-node"})
             if have:
                 req.add_header("Range", f"bytes={have}-")
-            with urllib.request.urlopen(req, timeout=60) as r:
+            try:
+                r = urllib.request.urlopen(req, timeout=60)
+            except urllib.error.HTTPError as exc:
+                if have and exc.code == 416:
+                    # Nothing past what we hold: the file is already whole
+                    # (a shard that landed before its siblings, say).
+                    self.active[name].update(got=have, total=have, done=True)
+                    return
+                raise
+            with r:
                 total = have + int(r.headers.get("Content-Length", 0))
                 self.active[name]["total"] = total
                 with open(dest, "ab" if have else "wb") as f:
@@ -608,6 +1020,12 @@ class GGUFDownloads:
                 raise RuntimeError(
                     f"{name} did not match its published digest; "
                     "the file was discarded.")
+            total = self.active[name]["total"]
+            if total and self.active[name]["got"] < total:
+                raise RuntimeError(
+                    f"{name} stopped short of its full size; start the "
+                    "download again to resume it.")
+            self.active[name]["done"] = True
         except Exception as exc:  # noqa: BLE001
             log.exception("gguf download failed")
             self.active[name]["error"] = str(exc)[:200]

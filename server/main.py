@@ -969,7 +969,7 @@ def _model_admin() -> dict:
     can be uninstalled, and whether it is busy right now."""
     import os  # noqa: PLC0415
     from . import portrait, talkinghead, video  # noqa: PLC0415
-    from .llamacpp import GGUF_DIR, LLAMACPP  # noqa: PLC0415
+    from .llamacpp import GGUF_DIR, LLAMACPP, removable_files  # noqa: PLC0415
     from .llm import MODEL_FILE as NINFER_MODEL_FILE  # noqa: PLC0415
     trellis_repo = os.environ.get("TRELLIS2_MODEL", "microsoft/TRELLIS.2-4B")
     trellis_loaded = pipeline.ENGINE.trellis_ready
@@ -1032,6 +1032,9 @@ def _model_admin() -> dict:
     for entry in llama.get("models", []):
         admin[entry["file"]] = {
             "kind": "file", "loc": GGUF_DIR / entry["file"],
+            # Every shard of a split GGUF, and the projector / draft head
+            # no other installed model still uses.
+            "files": removable_files(entry["file"]),
             "cache_key": None, "deletable": True,
             "busy": "llama-server is serving this file right now"
                     if (llama.get("running")
@@ -1080,7 +1083,8 @@ def model_delete(model_id: str, request: Request):
         raise HTTPException(status_code=404,
                             detail="Its files are already gone.")
     if adm["kind"] == "file":
-        Path(loc).unlink()
+        for f in adm.get("files") or [loc]:
+            Path(f).unlink(missing_ok=True)
     else:
         shutil.rmtree(loc)
     if adm.get("cache_key"):
@@ -1202,7 +1206,7 @@ def models_inventory():
     for entry in llama.get("models", []):
         prism = entry.get("engine") == "prism"
         models.append({
-            "id": entry["file"], "name": entry["file"],
+            "id": entry["file"], "name": entry.get("name") or entry["file"],
             "capability": "llm-gguf",
             "engine": "llama.cpp (PrismML fork)" if prism else "llama.cpp",
             "repo": GGUF_DIR_WIN,
@@ -1325,9 +1329,48 @@ def _require_operator(request: Request, what: str) -> None:
             detail=f"{what} is for the swarm admin or the node owner.")
 
 
+def _chat_status() -> dict:
+    """The chat lane as one thing, in the shape /v1/llm has always had.
+
+    Two engines can serve chat on this card, one at a time: ninfer, and
+    llama.cpp with a GGUF. Clients that only know /v1/llm (the Mac) see
+    whichever is serving — its id, context and OpenAI endpoint — so a
+    GGUF model is listed, switched to and talked to exactly like a
+    ninfer one."""
+    from .llamacpp import LLAMACPP, PORT as GGUF_PORT  # noqa: PLC0415
+    from .llm import PUBLIC_HOST  # noqa: PLC0415
+    st = LLM.status()
+    st["engine"] = "ninfer"
+    try:
+        g = LLAMACPP.status()
+    except Exception:  # noqa: BLE001 (a broken lane never hides the other)
+        log.exception("could not read the GGUF lane")
+        return st
+    st["gguf_models"] = [m["id"] for m in g.get("models", [])]
+    if g.get("running") and not st.get("running"):
+        st.update({
+            "installed": True, "running": True, "healthy": True,
+            "error": None, "engine": "llama.cpp",
+            "model": g.get("model_id"), "profile": None,
+            "context_length": g.get("context_length"),
+            "kv_pool_tokens": g.get("context_length"),
+            "max_concurrency": g.get("slots"),
+            "uptime_s": g.get("uptime_s"),
+            "vision": bool(next((m.get("mmproj") for m in g["models"]
+                                 if m["file"] == g.get("model")), False)),
+            "api": {
+                "openai": f"http://{PUBLIC_HOST}:{GGUF_PORT}/v1",
+                "note": "llama-server binds 127.0.0.1; off-box access is "
+                        "tailnet-only, or through this node's own "
+                        "/v1/chat/completions.",
+            },
+        })
+    return st
+
+
 @app.get("/v1/llm")
 def llm_status():
-    return LLM.status()
+    return _chat_status()
 
 
 @app.post("/v1/systemone")
@@ -1407,6 +1450,24 @@ def _fetchable_media(body) -> list[str]:
     return found
 
 
+def _llamacpp_dialect(body: dict) -> Optional[dict]:
+    """A chat body as llama-server needs it, or None when it is fine as is.
+
+    The two engines disagree on how thinking is switched: ninfer reads a
+    top-level `enable_thinking`, llama.cpp reads it only inside
+    `chat_template_kwargs` and does not reliably honour the top-level
+    spelling (silicon-optimizer #13). A client that speaks this node's
+    ninfer dialect gets what it asked for from either engine."""
+    if "enable_thinking" not in body:
+        return None
+    kwargs = body.get("chat_template_kwargs")
+    kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
+    out = {k: v for k, v in body.items() if k != "enable_thinking"}
+    kwargs.setdefault("enable_thinking", bool(body["enable_thinking"]))
+    out["chat_template_kwargs"] = kwargs
+    return out
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions_proxy(request: Request):
     """The OpenAI chat surface THROUGH the node, so member usage is
@@ -1451,6 +1512,10 @@ async def chat_completions_proxy(request: Request):
             detail=f"{', '.join(sorted(set(remote)))}: send media inline "
                    "as a data: URL — this node does not fetch URLs on a "
                    "caller's behalf.")
+    if port == GGUF_PORT and isinstance(parsed, dict):
+        fixed = _llamacpp_dialect(parsed)
+        if fixed is not None:
+            body = json.dumps(fixed).encode()
     stream = b'"stream": true' in body or b'"stream":true' in body
     from .hostos import bridge_curl_argv, chat_spool_dir  # noqa: PLC0415
     wsl_tmp = chat_spool_dir()
@@ -1499,12 +1564,27 @@ async def chat_completions_proxy(request: Request):
 def llm_models():
     """The Mac gateway polls this route for the node's LLM inventory —
     it showed up as steady 404s in the access log before it existed."""
-    st = LLM.status()
+    from .llamacpp import LLAMACPP  # noqa: PLC0415
+    st = _chat_status()
+    gguf = LLAMACPP.installed_models()
     return {
-        "models": st.get("installed_models", []),
+        # ninfer models by file name (as always), GGUF models by id.
+        # Either spelling goes back to POST /v1/llm/start as `model`.
+        "models": st.get("installed_models", []) + [m["id"] for m in gguf],
         "active": st.get("model") if st.get("running") else None,
         "context_length": st.get("context_length"),
         "max_concurrency": st.get("max_concurrency"),
+        # What each id is, for clients that want more than a name.
+        "details": [
+            {"id": LLM.model_id_for(f), "file": f, "engine": "ninfer"}
+            for f in st.get("installed_models", [])
+        ] + [
+            {"id": m["id"], "file": m["file"], "name": m["name"],
+             "engine": "llama.cpp", "size_gb": m["size_gb"],
+             "vision": m["mmproj"], "draft_head": m["mtp"],
+             "default_context": LLAMACPP.default_context(m["file"])}
+            for m in gguf
+        ],
     }
 
 
@@ -1537,15 +1617,32 @@ async def llm_start(request: Request):
             raise HTTPException(
                 status_code=400,
                 detail="context_length must be a number.") from None
-    try:
-        # The Mac sends the advertised id as `model` and the listed file
-        # as `model_file` (hub 156/162); older Macs sent the filename as
-        # `model`. All of them resolve here.
-        model_path = LLM.resolve_model(body.get("model"),
-                                       body.get("model_file"))
-    except UnknownModel as exc:
-        return JSONResponse(status_code=404, content={
-            "error": str(exc), "models": exc.choices})
+    from .llamacpp import (  # noqa: PLC0415
+        LLAMACPP, model_id as gguf_id, resolve_model as gguf_resolve)
+    named = body.get("model") or body.get("model_file")
+    gguf_file = None
+    if not named and LLAMACPP.running and not LLM.running:
+        # A context change while a GGUF model serves keeps that model.
+        gguf_file = LLAMACPP.model_file
+    model_path = None
+    if gguf_file is None:
+        try:
+            # The Mac sends the advertised id as `model` and the listed
+            # file as `model_file` (hub 156/162); older Macs sent the
+            # filename as `model`. All of them resolve here.
+            model_path = LLM.resolve_model(body.get("model"),
+                                           body.get("model_file"))
+        except UnknownModel as exc:
+            # Not a ninfer model: a GGUF one is switched to by the same
+            # call, under the id /v1/llm/models lists it by.
+            gguf_file = (gguf_resolve(body.get("model_file"))
+                         or gguf_resolve(body.get("model")))
+            if gguf_file is None:
+                return JSONResponse(status_code=404, content={
+                    "error": str(exc),
+                    "models": exc.choices + [
+                        gguf_id(f) for f in
+                        (m["file"] for m in LLAMACPP.installed_models())]})
     if STORE.queue_depth() > 0:
         raise HTTPException(
             status_code=409,
@@ -1556,6 +1653,9 @@ async def llm_start(request: Request):
         was_serving = LLM.running
         if was_serving:
             LLM.stop()  # switching model/profile/context
+        from .llamacpp import LLAMACPP as _gguf  # noqa: PLC0415
+        if _gguf.running:
+            _gguf.stop()  # one language engine at a time on this card
         _stop_hyperqwen_if_running()
         pipeline.ENGINE.unload()
         try:
@@ -1565,20 +1665,40 @@ async def llm_start(request: Request):
             if not was_serving:
                 raise
             raise RuntimeError(f"{exc} — {LLM.fall_back()}.") from None
+
+    def _switch_gguf():
+        # Engine missing or too old, shards incomplete: say so while the
+        # model serving now is still serving.
+        LLAMACPP.preflight(gguf_file)
+        was_serving = LLM.running
+        if was_serving:
+            LLM.stop()
+        _stop_hyperqwen_if_running()
+        pipeline.ENGINE.unload()
+        try:
+            LLAMACPP.start(gguf_file, context_length)
+        except (ValueError, RuntimeError) as exc:
+            if not was_serving:
+                raise
+            raise RuntimeError(f"{exc} — {LLM.fall_back()}.") from None
     try:
         # start() blocks up to ~3 min waiting healthy; on the event loop
         # that froze every route for the duration (hub 135).
-        await asyncio.to_thread(_switch)
+        await asyncio.to_thread(_switch_gguf if gguf_file else _switch)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from None
-    return LLM.status()
+    return _chat_status()
 
 
 @app.post("/v1/llm/stop")
 def llm_stop(request: Request):
+    """Stop whichever chat engine is serving."""
     _require_operator(request, "Stopping the chat model")
+    from .llamacpp import LLAMACPP  # noqa: PLC0415
     LLM.stop()
-    return LLM.status()
+    if LLAMACPP.running:
+        LLAMACPP.stop()
+    return _chat_status()
 
 
 @app.get("/v1/harness")
@@ -1946,8 +2066,11 @@ async def gguf_download(request: Request):
         "prism" if needs_prism(body["file"]) else "stock")
     GGUF_DL.start(body["repo"], body["file"])
     if body.get("mmproj"):
-        # The vision projector that belongs with the weights (27B Bonsai).
+        # The vision projector that belongs with the weights.
         GGUF_DL.start(body["repo"], body["mmproj"])
+    if body.get("mtp"):
+        # The draft head for speculative decoding (Qwen4).
+        GGUF_DL.start(body["repo"], body["mtp"])
     if body.get("lora"):
         # A runtime adapter named in the server-side registry — the URL
         # comes from there, never from the request.
@@ -1977,7 +2100,9 @@ async def gguf_start(request: Request):
         _stop_hyperqwen_if_running()
         pipeline.ENGINE.unload()
         ctx = body.get("context")
-        LLAMACPP.start(body.get("file", ""),
+        from .llamacpp import resolve_model as _resolve  # noqa: PLC0415
+        wanted = body.get("file") or body.get("model") or ""
+        LLAMACPP.start(_resolve(wanted) or wanted,
                        int(ctx) if ctx is not None else None,
                        lora=body.get("lora"))
     try:
