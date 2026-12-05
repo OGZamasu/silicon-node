@@ -2067,8 +2067,13 @@ async def gguf_download(request: Request):
         "prism" if needs_prism(body["file"]) else "stock")
     GGUF_DL.start(body["repo"], body["file"])
     if body.get("mmproj"):
-        # The vision projector that belongs with the weights.
-        GGUF_DL.start(body["repo"], body["mmproj"])
+        # The vision projector that belongs with the weights. A pick can
+        # keep it in another repository (a fine-tune sharing its base
+        # model's projector): that comes from the server-side pick, never
+        # from the request.
+        from .llamacpp import companion_repo  # noqa: PLC0415
+        GGUF_DL.start(companion_repo(body["file"], body["mmproj"],
+                                     body["repo"]), body["mmproj"])
     if body.get("mtp"):
         # The draft head for speculative decoding (Qwen4).
         GGUF_DL.start(body["repo"], body["mtp"])

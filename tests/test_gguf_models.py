@@ -448,3 +448,38 @@ def test_thinking_switch_is_translated_for_llama_cpp():
                                  "enable_thinking": True, "x": 1}})
     assert out == {"chat_template_kwargs": {"enable_thinking": True,
                                             "x": 1}}
+
+
+# -- a fine-tune that shares its base model's projector -------------------
+
+ABL = "Qwen4-35B-A3B-Abliterated-Q4_K_M.gguf"
+
+
+def test_the_abliterated_pick_uses_the_official_projector(library):
+    (library / ABL).write_bytes(gguf_header("qwen4exp"))
+    assert llamacpp.mmproj_for(ABL).name == MMPROJ
+    rows = {m["file"]: m for m in LLAMACPP.installed_models()}
+    assert rows[ABL]["id"] == "qwen4-35b-a3b-abliterated-q4_k_m"
+    assert rows[ABL]["mmproj"] is True
+    # The two models stay distinct names: the bare one is the stock model.
+    assert llamacpp.resolve_model("qwen4-35b-a3b") == Q4
+    assert llamacpp.resolve_model("qwen4-35b-a3b-abliterated") == ABL
+    assert llamacpp.min_build_for(ABL) == 12969
+
+
+def test_its_projector_comes_from_the_official_repository():
+    repo = llamacpp.companion_repo(
+        ABL, MMPROJ, "satellitedown/Qwen4-35B-A3B-Abliterated-GGUF")
+    assert repo == "ggml-org/Qwen4-35B-A3B-GGUF"
+    # Anything a pick does not vouch for stays in the caller's repo.
+    assert llamacpp.companion_repo(ABL, "other.gguf", "a/b") == "a/b"
+    assert llamacpp.companion_repo(SMALL, MMPROJ, "a/b") == "a/b"
+
+
+def test_uninstalling_one_leaves_the_projector_the_other_uses(library):
+    (library / ABL).write_bytes(gguf_header("qwen4exp"))
+    assert [p.name for p in llamacpp.removable_files(ABL)] == [ABL]
+    assert MMPROJ not in {p.name for p in llamacpp.removable_files(Q4)}
+    for part in Q4_PARTS:
+        (library / part).unlink()
+    assert {p.name for p in llamacpp.removable_files(ABL)} == {ABL, MMPROJ}

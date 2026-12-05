@@ -136,7 +136,29 @@ def _companion(model_file: str, kind: str, prefer: str) -> Path | None:
 def mmproj_for(model_file: str) -> Path | None:
     """The vision projector that belongs to a GGUF, if it was downloaded;
     Q8_0 preferred. None = text only."""
-    return _companion(model_file, "mmproj", "Q8_0")
+    found = _companion(model_file, "mmproj", "Q8_0")
+    if found is not None:
+        return found
+    # A pick may name a projector published under another model's name:
+    # a fine-tune that left the vision tower untouched uses its base
+    # model's projector as is.
+    name = Path(model_file).name
+    for pick in GGUF_PICKS:
+        if pick["file"] == name and pick.get("mmproj"):
+            projector = GGUF_DIR / pick["mmproj"]
+            if projector.exists():
+                return projector
+    return None
+
+
+def companion_repo(model_file: str, companion: str, repo: str) -> str:
+    """Where a pick's companion file is published, when that is not the
+    repository the weights come from."""
+    for pick in GGUF_PICKS:
+        mine = pick["file"] == Path(model_file).name
+        if mine and pick.get("mmproj") == companion:
+            return pick.get("mmproj_repo") or repo
+    return repo
 
 
 def mtp_for(model_file: str) -> Path | None:
@@ -259,13 +281,12 @@ def removable_files(model_file: str) -> list[Path]:
     same model still uses them."""
     name = Path(model_file).name
     files = [GGUF_DIR / part for part in split_parts(name)]
-    shared = any(
-        _family(p.name) == _family(name)
-        for p in GGUF_DIR.glob("*.gguf")
-        if p.name not in split_parts(name) and not is_companion(p.name)
-        and is_first_part(p.name))
-    if not shared:
-        files += [c for c in (mmproj_for(name), mtp_for(name)) if c]
+    others = [p.name for p in GGUF_DIR.glob("*.gguf")
+              if p.name not in split_parts(name)
+              and not is_companion(p.name) and is_first_part(p.name)]
+    in_use = {c for o in others for c in (mmproj_for(o), mtp_for(o)) if c}
+    files += [c for c in (mmproj_for(name), mtp_for(name))
+              if c and c not in in_use]
     return files
 
 
@@ -360,6 +381,21 @@ GGUF_PICKS = [
              "reads the 11.5 GB n-gram table from disk. Needs llama.cpp "
              "b12969 or newer — an older engine here is updated on "
              "first load."},
+    {"id": "qwen4-35b-a3b-abliterated",
+     "name": "Qwen4 35B-A3B Abliterated (Q4_K_M)",
+     "repo": "satellitedown/Qwen4-35B-A3B-Abliterated-GGUF",
+     "file": "Qwen4-35B-A3B-Abliterated-Q4_K_M.gguf",
+     # The vision tower is untouched by the ablation, so this shares the
+     # official projector with the stock pick instead of fetching a
+     # second, larger copy.
+     "mmproj": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+     "mmproj_repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "size_gb": 36.7,
+     "note": "Not-for-all-audiences. Qwen4 35B-A3B with its refusal "
+             "direction ablated (Heretic-style, by the author of "
+             "qwengine), quantized with the official importance matrix. "
+             "One 36 GB file; loads and serves like the stock pick and "
+             "shares its vision projector."},
     {"id": "bonsai-2-27b", "name": "Bonsai 2 27B (PrismML, ternary)",
      "repo": "prism-ml/Ternary-Bonsai-2-27B-gguf",
      "file": "Ternary-Bonsai-2-27B-PTQ1_0.gguf",
